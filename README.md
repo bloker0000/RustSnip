@@ -46,11 +46,13 @@ A screen snipper for Windows on Win+Shift+S and Print Screen, with a history, an
 
 ## Quick start
 
-Needs Windows 10 or 11 and Rust (stable, MSVC).
+Download `RustSnip.exe` from the [latest release](https://github.com/bloker0000/RustSnip/releases/latest) and run it: a 1.4 MB exe for Windows 10 or 11, nothing to install. It isn't signed, so SmartScreen may warn the first time; More info, then Run anyway starts it.
+
+To build it yourself, with Rust (stable, MSVC):
 
 ```sh
 cargo build --release
-target\release\RustSnip.exe   # a 1.3 MB exe, nothing to install
+target\release\RustSnip.exe
 ```
 
 It runs in the tray, and the first start shows a card with the shortcut. Starting it again opens the settings, and `--snip`, `--text`, `--history`, `--settings` and `--quit` pass that on to the running one.
