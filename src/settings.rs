@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+use crate::geometry::clamp01;
 use crate::system::{app_folder, log, screenshots_folder};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,6 +24,10 @@ pub const MIN_ANIMATION_SPEED: f32 = 0.25;
 pub const MAX_ANIMATION_SPEED: f32 = 3.0;
 /// fainter is easy to lose
 pub const MIN_PIN_OPACITY: f32 = 0.2;
+pub const MAX_BORDER_WIDTH: u32 = 400;
+pub const MAX_BORDER_RADIUS: u32 = 200;
+pub const MIN_PATTERN_SIZE: u32 = 2;
+pub const MAX_PATTERN_SIZE: u32 = 400;
 
 const KEY_NAMES: &[(u16, &str)] = &[
     (0x08, "Backspace"),
@@ -288,6 +293,34 @@ pub enum ThumbnailClick {
     Pin,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BorderStyle {
+    Solid,
+    Gradient,
+    Picture,
+    Pattern,
+}
+
+impl BorderStyle {
+    pub const ALL: [BorderStyle; 4] =
+        [BorderStyle::Solid, BorderStyle::Gradient, BorderStyle::Picture, BorderStyle::Pattern];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PatternShape {
+    Dots,
+    Squares,
+    Stripes,
+    Image,
+}
+
+impl PatternShape {
+    pub const ALL: [PatternShape; 4] =
+        [PatternShape::Dots, PatternShape::Squares, PatternShape::Stripes, PatternShape::Image];
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -329,10 +362,23 @@ pub struct Settings {
     pub thumbnail_click: ThumbnailClick,
     pub open_editor: bool,
     pub clipboard_file: bool,
+    pub scale_to_100: bool,
+
     pub border: bool,
+    pub border_style: BorderStyle,
     pub border_width: u32,
     pub border_color: String,
-    pub scale_to_100: bool,
+    pub border_second_color: String,
+    pub border_gradient_angle: f32,
+    pub border_image: String,
+    pub border_pattern: PatternShape,
+    pub border_pattern_size: u32,
+    pub border_pattern_gap: u32,
+    pub border_pattern_tilt: f32,
+    pub border_pattern_opacity: f32,
+    pub border_pattern_stagger: bool,
+    pub border_radius: u32,
+    pub border_shadow: f32,
 
     pub auto_save: bool,
     #[serde(alias = "save_dir")]
@@ -414,10 +460,23 @@ impl Default for Settings {
             thumbnail_click: ThumbnailClick::Edit,
             open_editor: false,
             clipboard_file: false,
+            scale_to_100: false,
+
             border: false,
+            border_style: BorderStyle::Solid,
             border_width: 1,
             border_color: "#7F7F7F".into(),
-            scale_to_100: false,
+            border_second_color: "#0A84FF".into(),
+            border_gradient_angle: 45.0,
+            border_image: String::new(),
+            border_pattern: PatternShape::Dots,
+            border_pattern_size: 12,
+            border_pattern_gap: 12,
+            border_pattern_tilt: 0.0,
+            border_pattern_opacity: 1.0,
+            border_pattern_stagger: true,
+            border_radius: 0,
+            border_shadow: 0.0,
 
             auto_save: false,
             save_directory: String::new(),
@@ -522,14 +581,22 @@ impl Settings {
         const MAX_JPEG_QUALITY: u32 = 100;
         const MIN_MAGNIFIER_ZOOM: u32 = 2;
         const MAX_MAGNIFIER_ZOOM: u32 = 24;
-        const MAX_BORDER_WIDTH: u32 = 40;
+        const FULL_TURN_DEGREES: f32 = 360.0;
+        const MAX_TILT_DEGREES: f32 = 90.0;
         const MAX_GLASS_REFRESH_MILLISECONDS: u32 = 10_000;
         const MAX_EDITOR_WIDTH: f32 = 64.0;
         self.dim = self.dim.clamp(0.0, MAX_DIM);
         self.preview_seconds = self.preview_seconds.clamp(MIN_PREVIEW_SECONDS, MAX_PREVIEW_SECONDS);
         self.jpeg_quality = self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
         self.magnifier_zoom = self.magnifier_zoom.clamp(MIN_MAGNIFIER_ZOOM, MAX_MAGNIFIER_ZOOM);
-        self.border_width = self.border_width.clamp(1, MAX_BORDER_WIDTH);
+        self.border_width = self.border_width.min(MAX_BORDER_WIDTH);
+        self.border_gradient_angle = self.border_gradient_angle.rem_euclid(FULL_TURN_DEGREES);
+        self.border_pattern_size = self.border_pattern_size.clamp(MIN_PATTERN_SIZE, MAX_PATTERN_SIZE);
+        self.border_pattern_gap = self.border_pattern_gap.min(MAX_PATTERN_SIZE);
+        self.border_pattern_tilt = self.border_pattern_tilt.clamp(-MAX_TILT_DEGREES, MAX_TILT_DEGREES);
+        self.border_pattern_opacity = clamp01(self.border_pattern_opacity);
+        self.border_radius = self.border_radius.min(MAX_BORDER_RADIUS);
+        self.border_shadow = clamp01(self.border_shadow);
         self.animation_speed = self.animation_speed.clamp(MIN_ANIMATION_SPEED, MAX_ANIMATION_SPEED);
         self.glass_refresh_milliseconds = self.glass_refresh_milliseconds.min(MAX_GLASS_REFRESH_MILLISECONDS);
         self.pin_opacity = self.pin_opacity.clamp(MIN_PIN_OPACITY, 1.0);

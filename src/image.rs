@@ -148,17 +148,26 @@ impl Image {
         out
     }
 
-    pub fn with_border(&self, width: u32, color: Color) -> Image {
-        let border = width;
-        let mut out = Image::new(self.width + 2 * border, self.height + 2 * border);
-        let bgra = [(color.b * 255.0) as u8, (color.g * 255.0) as u8, (color.r * 255.0) as u8, 255];
-        for pixel in out.pixels.as_chunks_mut::<BYTES_PER_PIXEL>().0 {
-            pixel.copy_from_slice(&bgra);
-        }
-        let row = self.width as usize * BYTES_PER_PIXEL;
-        for y in 0..self.height as usize {
-            let destination = ((y + border as usize) * out.width as usize + border as usize) * BYTES_PER_PIXEL;
-            out.pixels[destination..destination + row].copy_from_slice(&self.pixels[y * row..(y + 1) * row]);
+    /// bilinear, 0 to 255, transparent outside
+    pub fn sample(&self, x: f32, y: f32) -> [f32; BYTES_PER_PIXEL] {
+        let (left, top) = (x.floor(), y.floor());
+        let (right_weight, bottom_weight) = (x - left, y - top);
+        let (left, top) = (left as i32, top as i32);
+        let corners = [
+            (0, 0, (1.0 - right_weight) * (1.0 - bottom_weight)),
+            (1, 0, right_weight * (1.0 - bottom_weight)),
+            (0, 1, (1.0 - right_weight) * bottom_weight),
+            (1, 1, right_weight * bottom_weight),
+        ];
+        let mut out = [0.0; BYTES_PER_PIXEL];
+        for (step_x, step_y, weight) in corners {
+            if weight <= 0.0 {
+                continue;
+            }
+            let pixel = self.pixel(left + step_x, top + step_y);
+            for (channel, value) in out.iter_mut().zip(pixel) {
+                *channel += value as f32 * weight;
+            }
         }
         out
     }

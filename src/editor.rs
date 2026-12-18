@@ -16,8 +16,9 @@ use crate::graphics::text::{weight, Font, TextStyle};
 use crate::graphics::texture::Texture;
 use crate::image::{Image, BYTES_PER_PIXEL};
 use crate::ui::animation::{speed, VISIBLE};
+use crate::ui::color_picker::{self, Picked, Ring};
 use crate::ui::widgets::{self, icon, Kind, MenuItem};
-use crate::ui::{id, spring_slot, sub, theme, Cursor, Input, Response, Ui};
+use crate::ui::{id, spring_slot, sub, theme, Cursor, Id, Input, Response, Ui};
 use crate::window::{Event, Style, Window, WindowOptions};
 
 pub const TOOLBAR_HEIGHT: f32 = 52.0;
@@ -462,7 +463,8 @@ impl Fit {
         let left = first_x - bar.x0 + Tool::ALL.len() as f32 * BUTTON + SEPARATOR_GAP + GROUP_GAP;
         let right = theme::EDGE + copy_width + GROUP_GAP + SEPARATOR_GAP + 2.0 * BUTTON;
         let room = bar.width() - left - right - AIR;
-        let colors_width = PALETTE.len() as f32 * SWATCH;
+        // the swatches and the rainbow dot
+        let colors_width = (PALETTE.len() + 1) as f32 * SWATCH;
         let actions_width = ACTIONS.len() as f32 * BUTTON;
         let levels = [(true, true, true), (false, true, true), (false, false, true), (false, false, false)];
         let (all_actions, slider, all_colors) = levels
@@ -546,6 +548,12 @@ fn draw_crop(ui: &mut Ui, crop_rect: Rect, picture: Rect) {
 }
 
 impl Editor {
+    #[cfg(feature = "preview")]
+    pub fn open_more_colors(&mut self) {
+        self.window.ui.popup = Some(self.state.more_colors());
+        self.window.dirty = true;
+    }
+
     pub fn new(
         context: &Context,
         image: Arc<Image>,
@@ -1159,6 +1167,11 @@ impl EditorState {
         let mut x = self.tool_buttons(ui, first_x, y, context);
         separator(ui, x, y);
         x += SEPARATOR_GAP;
+        match color_picker::take(self.more_colors()) {
+            Some(Picked::Color(color)) => self.set_color(color, context),
+            Some(Picked::FromScreen) => context.commands.push(Command::PickColorFromScreen(self.more_colors())),
+            None => {}
+        }
         x = if fit.all_colors { self.swatches(ui, x, y, context) } else { self.color_menu(ui, x, y, context) };
         x += GROUP_GAP;
         self.stroke_picker(ui, x, y, fit, context);
@@ -1197,10 +1210,16 @@ impl EditorState {
         x
     }
 
+    /// one per editor, so a color from the screen finds its way back
+    fn more_colors(&self) -> Id {
+        sub(id("more-colors"), self.hwnd.0 as usize)
+    }
+
     fn swatches(&mut self, ui: &mut Ui, mut x: f32, y: f32, context: &mut Context) -> f32 {
         const HIT: f32 = 24.0;
         const DOT: f32 = 18.0;
         const RING: f32 = 26.0;
+        const RING_WIDTH: f32 = 2.0;
         let theme = ui.theme;
         for (i, code) in PALETTE.iter().enumerate() {
             let color = hex(*code);
@@ -1223,7 +1242,7 @@ impl EditorState {
                     Rect::centered(slot.center(), RING, RING),
                     RING * 0.5,
                     Color::TRANSPARENT,
-                    Some((2.0, theme.text.alpha(on_amount))),
+                    Some((RING_WIDTH, theme.text.alpha(on_amount))),
                     None,
                     1.0,
                 );
@@ -1234,7 +1253,17 @@ impl EditorState {
             }
             x += SWATCH;
         }
-        x
+        let more = self.more_colors();
+        let custom = !PALETTE.iter().any(|code| hex(*code).to_hex() == self.color.to_hex());
+        let custom_amount = ui.spring(more, spring_slot::ON, if custom { 1.0 } else { 0.0 }, speed::QUICK);
+        let ring = (custom_amount > VISIBLE).then(|| Ring {
+            gap: (RING - DOT) * 0.5,
+            width: RING_WIDTH,
+            color: theme.text.alpha(custom_amount),
+        });
+        let slot = Rect::centered(slot_at(x, y, SWATCH).center(), HIT, HIT);
+        color_picker::more_colors(ui, more, slot, DOT, ring, self.color);
+        x + SWATCH
     }
 
     fn color_menu(&mut self, ui: &mut Ui, x: f32, y: f32, context: &mut Context) -> f32 {
@@ -1242,10 +1271,12 @@ impl EditorState {
         const MENU_WIDTH: f32 = 180.0;
         let theme = ui.theme;
         let color_menu = id("color-menu");
-        if let Some(i) = ui.take_pick(color_menu) {
-            self.set_color(hex(PALETTE[i]), context);
-        }
         let slot = slot_at(x, y, BUTTON);
+        match ui.take_pick(color_menu) {
+            Some(i) if i < PALETTE.len() => self.set_color(hex(PALETTE[i]), context),
+            Some(_) => color_picker::open(ui, self.more_colors(), self.color),
+            None => {}
+        }
         let response = ui.interact(color_menu, slot);
         let hover = ui.hover_amount(&response);
         ui.painter.shape(slot, theme::CONTROL_RADIUS, theme.fill_hover.alpha(hover), None, None, 1.0);
@@ -1266,8 +1297,12 @@ impl EditorState {
             .iter()
             .zip(COLOR_NAMES)
             .map(|(code, name)| MenuItem::new(name).swatch(hex(*code)).checked(hex(*code).to_hex() == current))
+            .chain([MenuItem::new("More colors")
+                .separator()
+                .checked(!PALETTE.iter().any(|code| hex(*code).to_hex() == current))])
             .collect();
         widgets::menu(ui, color_menu, slot, MENU_WIDTH, items);
+        color_picker::popover(ui, self.more_colors(), slot, self.color);
         x + BUTTON
     }
 

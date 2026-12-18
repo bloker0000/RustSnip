@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod border;
 mod capture;
 mod clipboard;
 mod editor;
@@ -45,6 +46,7 @@ fn main() {
 
 // gpu first, or the exit code is 0x87a
 fn exit(code: i32) -> ! {
+    ui::color_picker::release();
     graphics::release();
     std::process::exit(code)
 }

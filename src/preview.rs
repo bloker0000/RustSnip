@@ -174,6 +174,116 @@ fn key(app: &mut App, hwnd: HWND, virtual_key: u8) {
     pump(app, 2);
 }
 
+/// a star with see-through points, standing in for a logo
+fn star() -> Image {
+    const SIDE: u32 = 128;
+    const POINTS: usize = 5;
+    const INNER: f32 = 0.42;
+    let mut image = Image::new(SIDE, SIDE);
+    for pixel in image.pixels.as_chunks_mut::<4>().0 {
+        *pixel = [0x00, 0x8C, 0xFF, 0xFF];
+    }
+    let center = SIDE as f32 * 0.5;
+    let corners: Vec<crate::geometry::Point> = (0..POINTS * 2)
+        .map(|i| {
+            let angle = i as f32 * std::f32::consts::PI / POINTS as f32 - std::f32::consts::FRAC_PI_2;
+            let reach = if i % 2 == 0 { center } else { center * INNER };
+            crate::geometry::point(center + reach * angle.cos(), center + reach * angle.sin())
+        })
+        .collect();
+    image.mask_polygon(&corners);
+    image
+}
+
+type Look = Box<dyn Fn(&mut crate::settings::Settings)>;
+
+/// the border page in a few looks, each with the full size result
+fn border_shots(app: &mut App, folder: &Path, prefix: &str) {
+    use crate::settings::{BorderStyle, PatternShape};
+    let before = app.context.settings.clone();
+    let data = crate::system::app_folder();
+    let logo = data.join("logo.png").display().to_string();
+    let picture = data.join("picture.png").display().to_string();
+    let _ = std::fs::write(&logo, encode_png(&star(), PngLevel::Fast).unwrap_or_default());
+    let wallpaper = desktop(&RECT { left: -2400, top: 0, right: 600, bottom: 1800 });
+    let _ = std::fs::write(&picture, encode_png(&wallpaper, PngLevel::Fast).unwrap_or_default());
+    let looks: Vec<(&str, Look)> = vec![
+        (
+            "solid",
+            Box::new(|settings| {
+                settings.border_width = 3;
+                settings.border_radius = 10;
+            }),
+        ),
+        (
+            "gradient",
+            Box::new(|settings| {
+                settings.border_style = BorderStyle::Gradient;
+                settings.border_width = 56;
+                settings.border_color = "#FF8C00".into();
+                settings.border_second_color = "#5E5CE6".into();
+                settings.border_radius = 14;
+                settings.border_shadow = 0.6;
+            }),
+        ),
+        (
+            "dots",
+            Box::new(|settings| {
+                settings.border_style = BorderStyle::Pattern;
+                settings.border_width = 40;
+                settings.border_color = "#101418".into();
+                settings.border_second_color = "#34C759".into();
+                settings.border_pattern_size = 8;
+                settings.border_pattern_gap = 10;
+                settings.border_pattern_tilt = 20.0;
+                settings.border_shadow = 0.8;
+            }),
+        ),
+        (
+            "logo",
+            Box::new(move |settings| {
+                settings.border_style = BorderStyle::Pattern;
+                settings.border_pattern = PatternShape::Image;
+                settings.border_image = logo.clone();
+                settings.border_width = 72;
+                settings.border_color = "#1B1F2A".into();
+                settings.border_pattern_size = 28;
+                settings.border_pattern_gap = 18;
+                settings.border_pattern_tilt = -15.0;
+                settings.border_pattern_opacity = 0.85;
+                settings.border_radius = 20;
+                settings.border_shadow = 0.7;
+            }),
+        ),
+        (
+            "picture",
+            Box::new(move |settings| {
+                settings.border_style = BorderStyle::Picture;
+                settings.border_image = picture.clone();
+                settings.border_width = 64;
+                settings.border_radius = 16;
+                settings.border_shadow = 0.7;
+            }),
+        ),
+    ];
+    let snip = desktop(&RECT { left: 2000, top: 600, right: 2900, bottom: 1150 });
+    for (name, look) in looks {
+        app.context.settings = before.clone();
+        app.context.settings.border = true;
+        look(&mut app.context.settings);
+        write(folder, &format!("{prefix}-{name}-snip"), &crate::border::apply(&snip, &app.context.settings));
+        if let Some(settings_window) = app.settings.as_mut() {
+            settings_window.page = settings_ui::page::BORDER;
+            settings_window.window.dirty = true;
+        }
+        pump(app, 12);
+        if let Some(settings_window) = app.settings.as_ref() {
+            save(folder, &format!("{prefix}-{name}"), &settings_window.window, false);
+        }
+    }
+    app.context.settings = before;
+}
+
 fn sample(area: RECT) -> Arc<Image> {
     Arc::new(desktop(&area))
 }
@@ -272,7 +382,7 @@ pub fn run(folder: &Path) -> i32 {
     app.run_command(Command::CloseHistory);
 
     app.run_command(Command::OpenSettings);
-    for page in 0..10 {
+    for page in 0..settings_ui::PAGE_COUNT {
         if let Some(settings_window) = app.settings.as_mut() {
             settings_window.page = page;
             settings_window.window.dirty = true;
@@ -281,6 +391,20 @@ pub fn run(folder: &Path) -> i32 {
         if let Some(settings_window) = app.settings.as_ref() {
             save(folder, &format!("settings-{page}"), &settings_window.window, false);
         }
+    }
+
+    border_shots(&mut app, folder, "border");
+    app.context.settings.border_color = "#3A7D8C".into();
+    if let Some(settings_window) = app.settings.as_mut() {
+        settings_window.page = settings_ui::page::BORDER;
+        settings_window.open_color_picker(3, "Color");
+    }
+    pump(&mut app, 15);
+    if let Some(settings_window) = app.settings.as_ref() {
+        save(folder, "color-picker", &settings_window.window, false);
+    }
+    if let Some(settings_window) = app.settings.as_mut() {
+        settings_window.window.ui.popup = None;
     }
 
     let picture = sample(RECT { left: 200, top: 160, right: 1600, bottom: 1000 });
@@ -301,6 +425,13 @@ pub fn run(folder: &Path) -> i32 {
         pump(&mut app, 25);
         if let Some(editor) = app.editors.last() {
             save(folder, "editor", &editor.window, false);
+        }
+        if let Some(editor) = app.editors.last_mut() {
+            editor.open_more_colors();
+        }
+        pump(&mut app, 15);
+        if let Some(editor) = app.editors.last() {
+            save(folder, "editor-color-picker", &editor.window, false);
         }
     }
 
@@ -340,6 +471,7 @@ pub fn run(folder: &Path) -> i32 {
     if let Some(settings_window) = app.settings.as_ref() {
         save(folder, "light-settings", &settings_window.window, false);
     }
+    border_shots(&mut app, folder, "light-border");
     app.note("Saved", "Snip 2026-12-14 21.30.05.png");
     pump(&mut app, 30);
     if let Some(window) = app.toast.window.as_ref() {

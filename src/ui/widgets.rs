@@ -345,7 +345,7 @@ impl MenuItem {
 pub const MENU_ROW: f32 = 32.0;
 pub const MENU_PADDING: f32 = 4.0;
 const MENU_SEPARATOR: f32 = 9.0;
-const MENU_GAP: f32 = 4.0;
+pub const MENU_GAP: f32 = 4.0;
 pub const MENU_RADIUS: f32 = 8.0;
 pub const MENU_SLIDE: f32 = 8.0;
 pub const MENU_GLYPH_CENTER: f32 = 20.0;

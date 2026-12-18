@@ -1,12 +1,19 @@
+use std::path::{Path, PathBuf};
+
 use windows::Win32::Foundation::{HWND, RECT};
 
 use crate::app::{Command, Context};
 use crate::editor;
 use crate::frame;
 use crate::geometry::*;
+use crate::graphics::graphics;
+use crate::graphics::painter::ImageOptions;
 use crate::graphics::text::weight;
+use crate::graphics::texture::Texture;
+use crate::image::{Image, ALPHA, BYTES_PER_PIXEL};
 use crate::settings::*;
 use crate::system::log_path;
+use crate::ui::color_picker::{self, Picked, Ring};
 use crate::ui::widgets::{self, icon, FieldOptions, Kind};
 use crate::ui::{id, sub, theme, Id, Ui};
 use crate::window::{Event, Style, Window, WindowOptions};
@@ -20,7 +27,8 @@ const MAX_WIDTH: f32 = 880.0;
 const SWATCH: f32 = 28.0;
 const HEX_WIDTH: f32 = 96.0;
 const SWATCHES_GAP: f32 = 8.0;
-const COLOR_WIDTH: f32 = SWATCHES.len() as f32 * SWATCH + SWATCHES_GAP + HEX_WIDTH;
+/// the swatches and the rainbow dot
+const COLOR_WIDTH: f32 = (SWATCHES.len() + 1) as f32 * SWATCH + SWATCHES_GAP + HEX_WIDTH;
 const SWATCH_HIT: f32 = 24.0;
 const SWATCH_DOT: f32 = 22.0;
 const SWATCH_DOT_RADIUS: f32 = SWATCH_DOT * 0.5;
@@ -29,17 +37,18 @@ const STATE_GAP: f32 = 12.0;
 const HISTORY_LIMITS: [u32; 6] = [100, 250, 500, 1000, 2500, 0];
 const HISTORY_DAYS: [u32; 5] = [7, 30, 60, 365, 0];
 
-mod page {
+pub mod page {
     pub const GENERAL: usize = 0;
     pub const SHORTCUTS: usize = 1;
     pub const SNIPPING: usize = 2;
     pub const AFTER_A_SNIP: usize = 3;
-    pub const SAVING: usize = 4;
-    pub const HISTORY: usize = 5;
-    pub const APPEARANCE: usize = 6;
-    pub const EDITOR: usize = 7;
-    pub const TEXT_RECOGNITION: usize = 8;
-    pub const ABOUT: usize = 9;
+    pub const BORDER: usize = 4;
+    pub const SAVING: usize = 5;
+    pub const HISTORY: usize = 6;
+    pub const APPEARANCE: usize = 7;
+    pub const EDITOR: usize = 8;
+    pub const TEXT_RECOGNITION: usize = 9;
+    pub const ABOUT: usize = 10;
 }
 
 /// same order as hook::Action::ALL
@@ -59,6 +68,7 @@ const PAGES: &[(&str, char)] = &[
     ("Shortcuts", icon::KEYBOARD),
     ("Snipping", icon::CLIPPING),
     ("After a snip", icon::CHECKBOX),
+    ("Border", icon::PICTURE),
     ("Saving", icon::SAVE),
     ("History", icon::HISTORY),
     ("Appearance", icon::PERSONALIZE),
@@ -66,6 +76,8 @@ const PAGES: &[(&str, char)] = &[
     ("Text recognition", icon::TEXT),
     ("About", icon::INFO),
 ];
+#[cfg(feature = "preview")]
+pub const PAGE_COUNT: usize = PAGES.len();
 
 type Get<T> = fn(&Settings) -> T;
 type Set<T> = fn(&mut Settings, T);
@@ -75,9 +87,11 @@ enum Control {
     Choice(&'static [&'static str], Get<usize>, Set<usize>),
     Slider { min: f32, max: f32, step: f32, get: Get<f32>, set: Set<f32>, format: fn(f32) -> String },
     Text(&'static str, Get<String>, Set<String>),
+    Pixels { min: u32, max: u32, get: Get<u32>, set: Set<u32> },
     Hotkey(usize),
     Folder,
     Executable,
+    BorderImage,
     Color(Get<String>, Set<String>),
     Ocr,
     Accent,
@@ -98,10 +112,18 @@ struct Row {
     title: &'static str,
     description: &'static str,
     control: Control,
+    shown: Option<Get<bool>>,
+}
+
+impl Row {
+    fn when(mut self, shown: Get<bool>) -> Row {
+        self.shown = Some(shown);
+        self
+    }
 }
 
 const fn row(page: usize, title: &'static str, description: &'static str, control: Control) -> Row {
-    Row { page, title, description, control }
+    Row { page, title, description, control, shown: None }
 }
 
 const fn hotkey_row(slot: usize) -> Row {
@@ -153,12 +175,25 @@ fn seconds(value: f32) -> String {
     format!("{value:.0} s")
 }
 
+fn degrees(value: f32) -> String {
+    format!("{value:.0}\u{00B0}")
+}
+
+fn border_style(settings: &Settings, style: BorderStyle) -> bool {
+    settings.border_style == style
+}
+
+fn pattern_shape(settings: &Settings, shape: PatternShape) -> bool {
+    border_style(settings, BorderStyle::Pattern) && settings.border_pattern == shape
+}
+
 fn rows() -> Vec<Row> {
     [
         general_rows(),
         shortcut_rows(),
         snipping_rows(),
         after_a_snip_rows(),
+        border_rows(),
         saving_rows(),
         history_rows(),
         appearance_rows(),
@@ -443,34 +478,175 @@ fn after_a_snip_rows() -> Vec<Row> {
         ),
         row(
             page::AFTER_A_SNIP,
-            "Add a border",
-            "A thin frame around every snip",
-            Control::Toggle(|settings| settings.border, |settings, value| settings.border = value),
-        ),
-        row(
-            page::AFTER_A_SNIP,
-            "Border width",
-            "In pixels",
-            Control::Slider {
-                min: 1.0,
-                max: 12.0,
-                step: 1.0,
-                get: |settings| settings.border_width as f32,
-                set: |settings, value| settings.border_width = value as u32,
-                format: |value| format!("{value:.0} px"),
-            },
-        ),
-        row(
-            page::AFTER_A_SNIP,
-            "Border color",
-            "",
-            Control::Color(|settings| settings.border_color.clone(), |settings, value| settings.border_color = value),
-        ),
-        row(
-            page::AFTER_A_SNIP,
             "Scale to 100%",
             "Shrinks snips from scaled screens to their normal size",
             Control::Toggle(|settings| settings.scale_to_100, |settings, value| settings.scale_to_100 = value),
+        ),
+    ]
+}
+
+fn border_rows() -> Vec<Row> {
+    let pattern = |settings: &Settings| border_style(settings, BorderStyle::Pattern);
+    let gradient = |settings: &Settings| border_style(settings, BorderStyle::Gradient);
+    let color =
+        || Control::Color(|settings| settings.border_color.clone(), |settings, value| settings.border_color = value);
+    let second_color = || {
+        Control::Color(
+            |settings| settings.border_second_color.clone(),
+            |settings, value| settings.border_second_color = value,
+        )
+    };
+    vec![
+        row(
+            page::BORDER,
+            "Add a border",
+            "Frames every snip before it's copied and saved",
+            Control::Toggle(|settings| settings.border, |settings, value| settings.border = value),
+        ),
+        row(
+            page::BORDER,
+            "Style",
+            "What fills the border",
+            Control::Choice(
+                &["Solid color", "Gradient", "Picture", "Pattern"],
+                |settings| BorderStyle::ALL.iter().position(|style| *style == settings.border_style).unwrap_or(0),
+                |settings, i| settings.border_style = BorderStyle::ALL[i],
+            ),
+        ),
+        row(
+            page::BORDER,
+            "Width",
+            "How far it reaches out from the snip",
+            Control::Pixels {
+                min: 0,
+                max: MAX_BORDER_WIDTH,
+                get: |settings| settings.border_width,
+                set: |settings, value| settings.border_width = value,
+            },
+        ),
+        row(page::BORDER, "Color", "", color()).when(|settings| border_style(settings, BorderStyle::Solid)),
+        row(page::BORDER, "Start color", "", color()).when(gradient),
+        row(page::BORDER, "End color", "", second_color()).when(gradient),
+        row(
+            page::BORDER,
+            "Direction",
+            "Which way the gradient runs, 0\u{00B0} is left to right",
+            Control::Slider {
+                min: 0.0,
+                max: 360.0,
+                step: 15.0,
+                get: |settings| settings.border_gradient_angle,
+                set: |settings, value| settings.border_gradient_angle = value,
+                format: degrees,
+            },
+        )
+        .when(gradient),
+        row(page::BORDER, "Picture", "Fills the border, cropped to fit", Control::BorderImage)
+            .when(|settings| border_style(settings, BorderStyle::Picture)),
+        row(
+            page::BORDER,
+            "Pattern",
+            "What repeats over the background",
+            Control::Choice(
+                &["Dots", "Squares", "Stripes", "An image, like a logo"],
+                |settings| PatternShape::ALL.iter().position(|shape| *shape == settings.border_pattern).unwrap_or(0),
+                |settings, i| settings.border_pattern = PatternShape::ALL[i],
+            ),
+        )
+        .when(pattern),
+        row(page::BORDER, "Image", "Its see-through parts show the background", Control::BorderImage)
+            .when(|settings| pattern_shape(settings, PatternShape::Image)),
+        row(page::BORDER, "Background", "", color()).when(pattern),
+        row(page::BORDER, "Pattern color", "", second_color()).when(|settings| {
+            border_style(settings, BorderStyle::Pattern) && settings.border_pattern != PatternShape::Image
+        }),
+        row(
+            page::BORDER,
+            "Size",
+            "Each one, the longest side for an image",
+            Control::Pixels {
+                min: MIN_PATTERN_SIZE,
+                max: MAX_PATTERN_SIZE,
+                get: |settings| settings.border_pattern_size,
+                set: |settings, value| settings.border_pattern_size = value,
+            },
+        )
+        .when(pattern),
+        row(
+            page::BORDER,
+            "Spacing",
+            "The gap between them",
+            Control::Pixels {
+                min: 0,
+                max: MAX_PATTERN_SIZE,
+                get: |settings| settings.border_pattern_gap,
+                set: |settings, value| settings.border_pattern_gap = value,
+            },
+        )
+        .when(pattern),
+        row(
+            page::BORDER,
+            "Tilt",
+            "Turns the whole pattern",
+            Control::Slider {
+                min: -45.0,
+                max: 45.0,
+                step: 1.0,
+                get: |settings| settings.border_pattern_tilt,
+                set: |settings, value| settings.border_pattern_tilt = value,
+                format: degrees,
+            },
+        )
+        .when(pattern),
+        row(
+            page::BORDER,
+            "Pattern opacity",
+            "",
+            Control::Slider {
+                min: 0.1,
+                max: 1.0,
+                step: 0.05,
+                get: |settings| settings.border_pattern_opacity,
+                set: |settings, value| settings.border_pattern_opacity = value,
+                format: percent,
+            },
+        )
+        .when(pattern),
+        row(
+            page::BORDER,
+            "Offset every other row",
+            "Half a step over, like bricks",
+            Control::Toggle(
+                |settings| settings.border_pattern_stagger,
+                |settings, value| settings.border_pattern_stagger = value,
+            ),
+        )
+        .when(|settings| {
+            border_style(settings, BorderStyle::Pattern) && settings.border_pattern != PatternShape::Stripes
+        }),
+        row(
+            page::BORDER,
+            "Rounded corners",
+            "Rounds the snip, and the border along with it",
+            Control::Pixels {
+                min: 0,
+                max: MAX_BORDER_RADIUS,
+                get: |settings| settings.border_radius,
+                set: |settings, value| settings.border_radius = value,
+            },
+        ),
+        row(
+            page::BORDER,
+            "Shadow",
+            "Lifts the snip off a wide border",
+            Control::Slider {
+                min: 0.0,
+                max: 1.0,
+                step: 0.05,
+                get: |settings| settings.border_shadow,
+                set: |settings, value| settings.border_shadow = value,
+                format: |value| if value <= 0.0 { "Off".into() } else { percent(value) },
+            },
         ),
     ]
 }
@@ -781,6 +957,21 @@ pub struct SettingsWindow {
     query: String,
     pub recording: Option<usize>,
     confirming: Option<ButtonAction>,
+    border_preview: Option<BorderPreview>,
+}
+
+/// the sample snip with the border as last set
+struct BorderPreview {
+    settings: Settings,
+    dark: bool,
+    texture: Texture,
+}
+
+/// what the window keeps between frames
+struct Kept<'a> {
+    recording: &'a mut Option<usize>,
+    confirming: &'a mut Option<ButtonAction>,
+    border_preview: &'a mut Option<BorderPreview>,
 }
 
 impl SettingsWindow {
@@ -797,11 +988,25 @@ impl SettingsWindow {
         };
         let mut window = Window::new(options).ok()?;
         window.frozen_backdrop = !context.settings.glass_live;
-        Some(SettingsWindow { window, page: 0, query: String::new(), recording: None, confirming: None })
+        Some(SettingsWindow {
+            window,
+            page: 0,
+            query: String::new(),
+            recording: None,
+            confirming: None,
+            border_preview: None,
+        })
     }
 
     pub fn handle(&mut self, event: &Event) {
         self.window.handle(event);
+    }
+
+    /// `index` counts the rows shown on the page
+    #[cfg(feature = "preview")]
+    pub fn open_color_picker(&mut self, index: usize, title: &str) {
+        self.window.ui.popup = Some(sub(sub(id("row"), (self.page, index, title)), "more"));
+        self.window.dirty = true;
     }
 
     pub fn render(&mut self, context: &mut Context) {
@@ -813,10 +1018,15 @@ impl SettingsWindow {
         let focused = self.window.input.focused;
         let hwnd = self.window.hwnd;
         let mut chrome_out = None;
-        let state = (&mut self.page, &mut self.query, &mut self.recording, &mut self.confirming);
+        let (page, query) = (&mut self.page, &mut self.query);
+        let kept = Kept {
+            recording: &mut self.recording,
+            confirming: &mut self.confirming,
+            border_preview: &mut self.border_preview,
+        };
         self.window.frame(&theme, |ui| {
             let chrome = frame::chrome(ui, "Settings", icon::SETTINGS, maximized, focused);
-            draw(ui, context, state, hwnd);
+            draw(ui, context, page, query, kept, hwnd);
             chrome_out = Some(chrome);
         });
         if let Some(chrome) = chrome_out {
@@ -833,17 +1043,12 @@ impl SettingsWindow {
     }
 }
 
-fn draw(
-    ui: &mut Ui,
-    context: &mut Context,
-    (page, query, recording, confirming): (&mut usize, &mut String, &mut Option<usize>, &mut Option<ButtonAction>),
-    hwnd: HWND,
-) {
+fn draw(ui: &mut Ui, context: &mut Context, page: &mut usize, query: &mut String, kept: Kept, hwnd: HWND) {
     let body = frame::body(ui);
     let side = rect(body.x0, body.y0, body.x0 + SIDE_WIDTH, body.y1);
     let sidebar = sidebar(ui, side, page, query);
     let content = rect(side.x1, body.y0, body.x1, body.y1);
-    page_rows(ui, context, content, sidebar, (*page, query, recording, confirming), hwnd);
+    page_rows(ui, context, content, sidebar, (*page, query), kept, hwnd);
 }
 
 #[derive(Clone, Copy)]
@@ -926,7 +1131,8 @@ fn page_rows(
     context: &mut Context,
     content: Rect,
     sidebar: Sidebar,
-    (page, query, recording, confirming): (usize, &str, &mut Option<usize>, &mut Option<ButtonAction>),
+    (page, query): (usize, &str),
+    kept: Kept,
     hwnd: HWND,
 ) {
     const LEFT: f32 = 12.0;
@@ -937,11 +1143,13 @@ fn page_rows(
     const EMPTY_BOTTOM: f32 = 24.0;
     let theme = ui.theme;
     let Sidebar { search, first, searching } = sidebar;
+    let Kept { recording, confirming, border_preview } = kept;
     ui.push_clip(content);
     let well = rect(content.x0, content.y0, content.x1 + theme::WINDOW_RADIUS, content.y1 + theme::WINDOW_RADIUS);
     ui.painter.shape(well, theme::WINDOW_RADIUS, theme.content_wash, None, None, 1.0);
     ui.pop_clip();
-    let all = rows();
+    let all: Vec<Row> =
+        rows().into_iter().filter(|candidate| candidate.shown.is_none_or(|shown| shown(&context.settings))).collect();
     let needle = query.trim().to_lowercase();
     let shown: Vec<&Row> = if searching {
         all.iter()
@@ -980,6 +1188,9 @@ fn page_rows(
         }
         if !searching && page == page::ABOUT {
             y = about(ui, rect_at(x0, y, width, 0.0), context) + GROUP_GAP;
+        }
+        if !searching && page == page::BORDER {
+            y = border_preview_card(ui, rect_at(x0, y, width, 0.0), &context.settings, border_preview) + GROUP_GAP;
         }
         let mut last_page = usize::MAX;
         for (i, setting) in shown.iter().enumerate() {
@@ -1049,6 +1260,102 @@ fn about(ui: &mut Ui, area: Rect, context: &Context) -> f32 {
     card.y1
 }
 
+fn border_preview_card(
+    ui: &mut Ui,
+    area: Rect,
+    settings: &Settings,
+    border_preview: &mut Option<BorderPreview>,
+) -> f32 {
+    const CARD_HEIGHT: f32 = 300.0;
+    const INSET: f32 = 20.0;
+    const OFF_OPACITY: f32 = 0.35;
+    let card = rect_at(area.x0, area.y0, area.width(), CARD_HEIGHT);
+    widgets::card(ui, card);
+    let dark = ui.theme.dark;
+    if border_preview.as_ref().is_none_or(|shown| shown.dark != dark || shown.settings != *settings) {
+        let framed = crate::border::apply(&sample_snip(dark), settings);
+        let stride = framed.width * BYTES_PER_PIXEL as u32;
+        *border_preview = Texture::from_pixels(&graphics(), framed.width, framed.height, &framed.pixels, stride, true)
+            .ok()
+            .map(|texture| BorderPreview { settings: settings.clone(), dark, texture });
+    }
+    if let Some(shown) = border_preview.as_ref() {
+        let (width, height) = (shown.texture.width as f32, shown.texture.height as f32);
+        let room = card.shrink(INSET);
+        let fit = (room.width() / width).min(room.height() / height);
+        let options = ImageOptions { opacity: if settings.border { 1.0 } else { OFF_OPACITY }, ..Default::default() };
+        ui.painter.image(
+            &shown.texture,
+            Rect::centered(room.center(), width * fit, height * fit),
+            rect(0.0, 0.0, width, height),
+            &options,
+        );
+    }
+    card.y1
+}
+
+#[derive(Clone, Copy)]
+enum Shade {
+    Window,
+    TitleBar,
+    Sidebar,
+    Heading,
+    Line,
+    Accent,
+}
+
+/// a made-up app window, x, y, width, height
+const SAMPLE_BLOCKS: [(u32, u32, u32, u32, Shade); 18] = [
+    (0, 0, 640, 400, Shade::Window),
+    (0, 0, 640, 36, Shade::TitleBar),
+    (0, 36, 150, 364, Shade::Sidebar),
+    (20, 64, 96, 8, Shade::Line),
+    (20, 96, 72, 8, Shade::Line),
+    (20, 128, 110, 8, Shade::Line),
+    (20, 160, 84, 8, Shade::Line),
+    (20, 192, 64, 8, Shade::Line),
+    (180, 64, 220, 16, Shade::Heading),
+    (180, 104, 420, 8, Shade::Line),
+    (180, 126, 380, 8, Shade::Line),
+    (180, 148, 410, 8, Shade::Line),
+    (180, 170, 300, 8, Shade::Line),
+    (180, 210, 400, 8, Shade::Line),
+    (180, 232, 360, 8, Shade::Line),
+    (180, 254, 240, 8, Shade::Line),
+    (180, 300, 120, 32, Shade::Accent),
+    (316, 300, 96, 32, Shade::Sidebar),
+];
+const SAMPLE_WIDTH: u32 = 640;
+const SAMPLE_HEIGHT: u32 = 400;
+
+fn sample_snip(dark: bool) -> Image {
+    const ACCENT: u32 = 0xFF8C00;
+    let shade = |shade: Shade| match (shade, dark) {
+        (Shade::Window, false) => 0xFFFFFF,
+        (Shade::Window, true) => 0x202020,
+        (Shade::TitleBar, false) => 0xEDEDED,
+        (Shade::TitleBar, true) => 0x2C2C2C,
+        (Shade::Sidebar, false) => 0xF5F5F5,
+        (Shade::Sidebar, true) => 0x272727,
+        (Shade::Heading, false) => 0x1F1F1F,
+        (Shade::Heading, true) => 0xE8E8E8,
+        (Shade::Line, false) => 0xD4D4D4,
+        (Shade::Line, true) => 0x4A4A4A,
+        (Shade::Accent, _) => ACCENT,
+    };
+    let mut image = Image::new(SAMPLE_WIDTH, SAMPLE_HEIGHT);
+    for (x, y, width, height, which) in SAMPLE_BLOCKS {
+        let mut bgra = u32::to_le_bytes(shade(which));
+        bgra[ALPHA] = u8::MAX;
+        for row in y..y + height {
+            let start = (row * SAMPLE_WIDTH + x) as usize * BYTES_PER_PIXEL;
+            let span = &mut image.pixels[start..start + width as usize * BYTES_PER_PIXEL];
+            span.as_chunks_mut::<BYTES_PER_PIXEL>().0.fill(bgra);
+        }
+    }
+    image
+}
+
 #[allow(clippy::too_many_arguments)]
 fn row_ui(
     ui: &mut Ui,
@@ -1109,6 +1416,16 @@ fn row_ui(
                 set(settings, value);
             }
         }
+        Control::Pixels { min, max, get, set } => {
+            // squared, so small sizes get most of the track
+            let pixels = get(settings);
+            let range = (max - min) as f32;
+            let mut position = (pixels.saturating_sub(*min) as f32 / range).sqrt();
+            let label = format!("{pixels} px");
+            if widgets::slider_labeled(ui, row_id, field_area, &mut position, 0.0..=1.0, 0.0, &label) {
+                set(settings, min + (position * position * range).round() as u32);
+            }
+        }
         Control::Text(placeholder, get, set) => {
             let mut value = get(settings);
             let options = FieldOptions { placeholder, ..Default::default() };
@@ -1116,16 +1433,28 @@ fn row_ui(
                 set(settings, value);
             }
         }
-        Control::Folder => folder_field(ui, place, settings, hwnd),
-        Control::Executable => app_field(ui, place, settings, hwnd),
+        Control::Folder => {
+            let start = settings.save_folder();
+            let shown = start.display().to_string();
+            let pick = |_: &str| crate::export::folder_dialog(hwnd, &start);
+            path_field(ui, place, &mut settings.save_directory, &shown, (icon::FOLDER, "Choose a folder"), pick);
+        }
+        Control::Executable => {
+            let pick = |_: &str| crate::export::executable_dialog(hwnd);
+            path_field(ui, place, &mut settings.external_editor, "mspaint", (icon::OPEN_WITH, "Choose an app"), pick);
+        }
+        Control::BorderImage => {
+            let pick = |current: &str| crate::export::image_dialog(hwnd, Path::new(current));
+            path_field(ui, place, &mut settings.border_image, "No image yet", (icon::PICTURE, "Choose an image"), pick);
+        }
         Control::Hotkey(slot) => hotkey_field(ui, place, *slot, settings, &mut context.commands, recording),
         Control::Color(get, set) => {
             let current = get(settings);
-            if let Some(picked) = color_row(ui, row_id, control_area, center_y, &current) {
+            if let Some(picked) = color_row(ui, row_id, control_area, center_y, &current, &mut context.commands) {
                 set(settings, picked);
             }
         }
-        Control::Accent => accent_picker(ui, place, settings),
+        Control::Accent => accent_picker(ui, place, settings, &mut context.commands),
         Control::Ocr => ocr_language(ui, place, settings, &context.ocr_languages),
         Control::Button(label, action) => action_button(ui, place, label, *action, context, confirming),
     }
@@ -1167,37 +1496,22 @@ fn row_text(ui: &mut Ui, setting: &Row, area: Rect, control_area: Rect) {
     }
 }
 
-fn folder_field(ui: &mut Ui, place: ControlPlace, settings: &mut Settings, hwnd: HWND) {
+fn path_field(
+    ui: &mut Ui,
+    place: ControlPlace,
+    value: &mut String,
+    placeholder: &str,
+    (glyph, tooltip): (char, &str),
+    pick: impl FnOnce(&str) -> Option<PathBuf>,
+) {
     let ControlPlace { id: row_id, field: field_area, .. } = place;
-    let mut folder = settings.save_directory.clone();
-    let shown = settings.save_folder().display().to_string();
     let (field, browse) = field_and_button(field_area);
-    let options = FieldOptions { placeholder: &shown, ..Default::default() };
-    if widgets::text_field(ui, row_id, field, &mut folder, &options).changed {
-        settings.save_directory = folder;
-    }
-    let response = widgets::button(ui, sub(row_id, "browse"), browse, "", Some(icon::FOLDER), Kind::Standard);
-    ui.tooltip(&response, "Choose a folder");
+    widgets::text_field(ui, row_id, field, value, &FieldOptions { placeholder, ..Default::default() });
+    let response = widgets::button(ui, sub(row_id, "browse"), browse, "", Some(glyph), Kind::Standard);
+    ui.tooltip(&response, tooltip);
     if response.clicked {
-        if let Some(path) = crate::export::folder_dialog(hwnd, &settings.save_folder()) {
-            settings.save_directory = path.display().to_string();
-        }
-    }
-}
-
-fn app_field(ui: &mut Ui, place: ControlPlace, settings: &mut Settings, hwnd: HWND) {
-    let ControlPlace { id: row_id, field: field_area, .. } = place;
-    let mut editor = settings.external_editor.clone();
-    let (field, browse) = field_and_button(field_area);
-    let options = FieldOptions { placeholder: "mspaint", ..Default::default() };
-    if widgets::text_field(ui, row_id, field, &mut editor, &options).changed {
-        settings.external_editor = editor;
-    }
-    let response = widgets::button(ui, sub(row_id, "browse"), browse, "", Some(icon::OPEN_WITH), Kind::Standard);
-    ui.tooltip(&response, "Choose an app");
-    if response.clicked {
-        if let Some(path) = crate::export::executable_dialog(hwnd) {
-            settings.external_editor = path.display().to_string();
+        if let Some(path) = pick(value) {
+            *value = path.display().to_string();
         }
     }
 }
@@ -1259,7 +1573,7 @@ fn hotkey_field(
     }
 }
 
-fn accent_picker(ui: &mut Ui, place: ControlPlace, settings: &mut Settings) {
+fn accent_picker(ui: &mut Ui, place: ControlPlace, settings: &mut Settings, commands: &mut Vec<Command>) {
     const GLYPH: f32 = 10.0;
     const GLYPH_ALPHA: f32 = 0.9;
     let theme = ui.theme;
@@ -1284,7 +1598,7 @@ fn accent_picker(ui: &mut Ui, place: ControlPlace, settings: &mut Settings) {
         settings.accent.clear();
     }
     let rest = rect(control_area.x0 + SWATCH, control_area.y0, control_area.x1, control_area.y1);
-    if let Some(picked) = color_row(ui, row_id, rest, center_y, if on { "" } else { &current }) {
+    if let Some(picked) = color_row(ui, row_id, rest, center_y, if on { "" } else { &current }, commands) {
         settings.accent = picked;
     }
 }
@@ -1344,30 +1658,50 @@ fn field_and_button(area: Rect) -> (Rect, Rect) {
     (rect(area.x0, area.y0, button.x0 - GAP, area.y1), button)
 }
 
-fn color_row(ui: &mut Ui, row_id: u64, area: Rect, center_y: f32, current: &str) -> Option<String> {
+fn color_row(
+    ui: &mut Ui,
+    row_id: u64,
+    area: Rect,
+    center_y: f32,
+    current: &str,
+    commands: &mut Vec<Command>,
+) -> Option<String> {
     const HOVER_GROW: f32 = 0.12;
+    const RING_WIDTH: f32 = 2.0;
     let theme = ui.theme;
-    let mut out = None;
+    let more = sub(row_id, "more");
+    let mut out = match color_picker::take(more) {
+        Some(Picked::Color(color)) => Some(color.to_hex()),
+        Some(Picked::FromScreen) => {
+            commands.push(Command::PickColorFromScreen(more));
+            None
+        }
+        None => None,
+    };
+    let current = out.clone().unwrap_or_else(|| current.to_string());
+    let current_color = Color::from_hex(&current);
     let field = rect(
         area.x1 - HEX_WIDTH,
         center_y - theme::CONTROL_HEIGHT * 0.5,
         area.x1,
         center_y + theme::CONTROL_HEIGHT * 0.5,
     );
-    let mut x = field.x0 - SWATCHES_GAP - SWATCHES.len() as f32 * SWATCH;
+    let mut x = field.x0 - SWATCHES_GAP - (SWATCHES.len() + 1) as f32 * SWATCH;
+    let mut on_a_swatch = false;
     for (i, code) in SWATCHES.iter().enumerate() {
         let color = hex(*code);
         let slot = Rect::centered(point(x + SWATCH * 0.5, center_y), SWATCH_HIT, SWATCH_HIT);
         let response = ui.interact(sub(row_id, ("swatch", i)), slot);
         let hover = ui.hover_amount(&response);
-        let on = Color::from_hex(current).is_some_and(|parsed| parsed.to_hex() == color.to_hex());
+        let on = current_color.is_some_and(|parsed| parsed.to_hex() == color.to_hex());
+        on_a_swatch |= on;
         let grow = 1.0 + HOVER_GROW * hover;
         let shown = Rect::centered(slot.center(), SWATCH_DOT * grow, SWATCH_DOT * grow);
         ui.painter.shape(
             shown,
             SWATCH_DOT_RADIUS * grow,
             color,
-            Some((if on { 2.0 } else { 1.0 }, if on { theme.text } else { theme.stroke })),
+            Some((if on { RING_WIDTH } else { 1.0 }, if on { theme.text } else { theme.stroke })),
             None,
             1.0,
         );
@@ -1376,6 +1710,10 @@ fn color_row(ui: &mut Ui, row_id: u64, area: Rect, center_y: f32, current: &str)
         }
         x += SWATCH;
     }
+    let slot = Rect::centered(point(x + SWATCH * 0.5, center_y), SWATCH_HIT, SWATCH_HIT);
+    let ring =
+        (current_color.is_some() && !on_a_swatch).then_some(Ring { gap: 0.0, width: RING_WIDTH, color: theme.text });
+    color_picker::more_colors(ui, more, slot, SWATCH_DOT, ring, current_color.unwrap_or(theme.accent));
     // half typed values
     thread_local! {
         static TYPING: std::cell::RefCell<std::collections::HashMap<u64, String>> = Default::default();

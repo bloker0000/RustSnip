@@ -580,13 +580,7 @@ impl State {
     fn capture_color(&mut self, context: &mut Context) {
         let Some(frozen) = &self.frozen else { return };
         let pixel = frozen.image.pixel(self.cursor.x as i32 - frozen.origin.x, self.cursor.y as i32 - frozen.origin.y);
-        let hex = format!("#{:02X}{:02X}{:02X}", pixel[2], pixel[1], pixel[0]);
-        context.commands.push(Command::CopyText(hex.clone()));
-        context.commands.push(Command::Notify {
-            title: format!("Copied {hex}"),
-            body: format!("rgb({}, {}, {})", pixel[2], pixel[1], pixel[0]),
-            color: Some(rgb8(pixel[2], pixel[1], pixel[0])),
-        });
+        context.commands.push(Command::ColorPicked(rgb8(pixel[2], pixel[1], pixel[0])));
         self.close(None);
     }
 

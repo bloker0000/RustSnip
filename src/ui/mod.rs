@@ -1,5 +1,6 @@
 // immediate mode, lasting state lives in UiState
 pub mod animation;
+pub mod color_picker;
 pub mod theme;
 pub mod widgets;
 

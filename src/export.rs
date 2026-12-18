@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GENERIC_WRITE, HWND};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2};
 use windows::Win32::System::Com::*;
@@ -147,27 +147,73 @@ fn wic_save(image: &Image, path: &Path, format: ImageFormat, quality: u32) -> wi
     Ok(())
 }
 
-fn filter(name: &str, pattern: &str) -> (Vec<u16>, Vec<u16>) {
-    (crate::system::wide(name), crate::system::wide(pattern))
+pub fn load_image(path: &Path) -> Result<Image, String> {
+    wic_load(path).map_err(|error| error.to_string())
+}
+
+fn wic_load(path: &Path) -> windows::core::Result<Image> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(
+            &HSTRING::from(path.as_os_str()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &decoder.GetFrame(0)?)?;
+        let (mut width, mut height) = (0, 0);
+        converted.GetSize(&mut width, &mut height)?;
+        let mut image = Image::new(width, height);
+        converted.CopyPixels(std::ptr::null(), width * BYTES_PER_PIXEL as u32, &mut image.pixels)?;
+        Ok(image)
+    }
+}
+
+fn set_types(dialog: &IFileDialog, types: &[(&str, &str)]) {
+    let wide: Vec<(Vec<u16>, Vec<u16>)> =
+        types.iter().map(|(name, pattern)| (crate::system::wide(name), crate::system::wide(pattern))).collect();
+    let specs: Vec<COMDLG_FILTERSPEC> = wide
+        .iter()
+        .map(|(name, pattern)| COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) })
+        .collect();
+    let _ = unsafe { dialog.SetFileTypes(&specs) };
+}
+
+fn set_folder(dialog: &IFileDialog, folder: &Path) {
+    unsafe {
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
+            let _ = dialog.SetFolder(&item);
+        }
+    }
+}
+
+fn show(dialog: &IFileDialog, owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(display.to_string().ok()?);
+        CoTaskMemFree(Some(display.0 as *const _));
+        Some(path)
+    }
+}
+
+fn open_dialog() -> Option<IFileOpenDialog> {
+    unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok() }
 }
 
 pub fn save_dialog(owner: HWND, folder: &Path, name: &str, format: ImageFormat) -> Option<(PathBuf, ImageFormat)> {
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let types = [
-            filter("PNG image", "*.png"),
-            filter("JPEG image", "*.jpg;*.jpeg"),
-            filter("Bitmap", "*.bmp"),
-            filter("TIFF image", "*.tif;*.tiff"),
-        ];
-        let specs: Vec<COMDLG_FILTERSPEC> = types
-            .iter()
-            .map(|(name, pattern)| COMDLG_FILTERSPEC {
-                pszName: PCWSTR(name.as_ptr()),
-                pszSpec: PCWSTR(pattern.as_ptr()),
-            })
-            .collect();
-        let _ = dialog.SetFileTypes(&specs);
+        set_types(
+            &dialog,
+            &[
+                ("PNG image", "*.png"),
+                ("JPEG image", "*.jpg;*.jpeg"),
+                ("Bitmap", "*.bmp"),
+                ("TIFF image", "*.tif;*.tiff"),
+            ],
+        );
         let index = match format {
             ImageFormat::Png => dialog_type::PNG,
             ImageFormat::Jpeg => dialog_type::JPEG,
@@ -178,15 +224,9 @@ pub fn save_dialog(owner: HWND, folder: &Path, name: &str, format: ImageFormat) 
         let _ = dialog.SetDefaultExtension(&HSTRING::from(format.extension()));
         let _ = dialog.SetFileName(&HSTRING::from(name));
         let _ = std::fs::create_dir_all(folder);
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
-            let _ = dialog.SetFolder(&item);
-        }
+        set_folder(&dialog, folder);
         let _ = dialog.SetOptions(dialog.GetOptions().unwrap_or_default() | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
-        dialog.Show(Some(owner)).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = PathBuf::from(display.to_string().ok()?);
-        CoTaskMemFree(Some(display.0 as *const _));
+        let path = show(&dialog, owner)?;
         let chosen = match dialog.GetFileTypeIndex().unwrap_or(dialog_type::PNG) {
             dialog_type::JPEG => ImageFormat::Jpeg,
             dialog_type::BMP => ImageFormat::Bmp,
@@ -200,38 +240,28 @@ pub fn save_dialog(owner: HWND, folder: &Path, name: &str, format: ImageFormat) 
 }
 
 pub fn folder_dialog(owner: HWND, start: &Path) -> Option<PathBuf> {
+    let dialog = open_dialog()?;
     unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let _ = dialog.SetOptions(dialog.GetOptions().unwrap_or_default() | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
-            let _ = dialog.SetFolder(&item);
-        }
-        dialog.Show(Some(owner)).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = PathBuf::from(display.to_string().ok()?);
-        CoTaskMemFree(Some(display.0 as *const _));
-        Some(path)
     }
+    set_folder(&dialog, start);
+    show(&dialog, owner)
 }
 
 pub fn executable_dialog(owner: HWND) -> Option<PathBuf> {
-    unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let types = [filter("Programs", "*.exe")];
-        let specs: Vec<COMDLG_FILTERSPEC> = types
-            .iter()
-            .map(|(name, pattern)| COMDLG_FILTERSPEC {
-                pszName: PCWSTR(name.as_ptr()),
-                pszSpec: PCWSTR(pattern.as_ptr()),
-            })
-            .collect();
-        let _ = dialog.SetFileTypes(&specs);
-        dialog.Show(Some(owner)).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = PathBuf::from(display.to_string().ok()?);
-        CoTaskMemFree(Some(display.0 as *const _));
-        Some(path)
+    let dialog = open_dialog()?;
+    set_types(&dialog, &[("Programs", "*.exe")]);
+    show(&dialog, owner)
+}
+
+pub fn image_dialog(owner: HWND, current: &Path) -> Option<PathBuf> {
+    let dialog = open_dialog()?;
+    set_types(
+        &dialog,
+        &[("Images", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.ico;*.tif;*.tiff;*.webp;*.heic"), ("All files", "*.*")],
+    );
+    if let Some(folder) = current.parent().filter(|folder| folder.is_dir()) {
+        set_folder(&dialog, folder);
     }
+    show(&dialog, owner)
 }

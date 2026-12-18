@@ -36,7 +36,7 @@ use crate::tray::{self, Header, PopupMenu, Tray};
 use crate::ui::animation::speed;
 use crate::ui::theme::{self, Theme};
 use crate::ui::widgets::{self, icon, MenuItem};
-use crate::ui::{id, Modifiers};
+use crate::ui::{color_picker, id, Id, Modifiers};
 use crate::window::{self, Event, Style, Window, WindowOptions};
 use crate::worker::{self, Done, Finish, Job, Worker};
 
@@ -99,30 +99,67 @@ pub struct Captured {
 
 pub enum Command {
     Run(Action),
-    StartSnip { mode: Option<SnipMode>, delay: Option<u32>, purpose: Purpose },
+    StartSnip {
+        mode: Option<SnipMode>,
+        delay: Option<u32>,
+        purpose: Purpose,
+    },
     Captured(Box<Captured>),
     CopyText(String),
-    Notify { title: String, body: String, color: Option<Color> },
+    /// the eyedropper of a color picker
+    PickColorFromScreen(Id),
+    ColorPicked(Color),
+    Notify {
+        title: String,
+        body: String,
+        color: Option<Color>,
+    },
     OpenHistory,
     CloseHistory,
     OpenSettings,
     CloseSettings,
-    OpenEditor { image: Arc<Image>, id: Option<String> },
+    OpenEditor {
+        image: Arc<Image>,
+        id: Option<String>,
+    },
     CloseEditor(HWND),
-    Pin { image: Arc<Image>, at: Option<RECT> },
-    PinMenu { hwnd: HWND, at: POINT },
+    Pin {
+        image: Arc<Image>,
+        at: Option<RECT>,
+    },
+    PinMenu {
+        hwnd: HWND,
+        at: POINT,
+    },
     PinActualSize(HWND),
     ClosePin(HWND),
-    Ocr { image: Arc<Image>, id: Option<String> },
-    SaveAs { image: Arc<Image>, info: SnipInfo },
-    SaveTo { image: Arc<Image>, path: PathBuf },
-    Copy { image: Arc<Image>, note: bool },
-    OpenExternal { image: Arc<Image> },
+    Ocr {
+        image: Arc<Image>,
+        id: Option<String>,
+    },
+    SaveAs {
+        image: Arc<Image>,
+        info: SnipInfo,
+    },
+    SaveTo {
+        image: Arc<Image>,
+        path: PathBuf,
+    },
+    Copy {
+        image: Arc<Image>,
+        note: bool,
+    },
+    OpenExternal {
+        image: Arc<Image>,
+    },
     ShowInFolder(PathBuf),
     OpenFile(PathBuf),
     Delete(Vec<String>),
     ClearHistory,
-    History { id: String, action: HistoryAction },
+    History {
+        id: String,
+        action: HistoryAction,
+    },
     RecordHotkey(Option<usize>),
     TogglePause,
     Quit,
@@ -250,6 +287,8 @@ pub struct App {
     loads: HashMap<String, (HistoryAction, String)>,
     landing: Option<Landing>,
     after_overlay: Vec<Command>,
+    /// the color picker waiting on the screen
+    color_for: Option<Id>,
     recording: Option<usize>,
     counter: u64,
     save_at: Option<Instant>,
@@ -585,6 +624,7 @@ impl App {
             loads: HashMap::new(),
             landing: None,
             after_overlay: Vec::new(),
+            color_for: None,
             recording: None,
             counter: 0,
             save_at: None,
@@ -994,6 +1034,7 @@ impl App {
     }
 
     fn start_snip(&mut self, mode: Option<SnipMode>, delay: Option<u32>, purpose: Purpose) {
+        self.color_for = None;
         if let Some(popup) = self.popup.as_mut() {
             popup.window.hide();
             popup.gone = true;
@@ -1209,9 +1250,7 @@ impl App {
             }
         }
         if settings.border {
-            let color = Color::from_hex(&settings.border_color).unwrap_or(hex(0x7F7F7F));
-            let base = processed.as_ref().unwrap_or(&image);
-            processed = Some(base.with_border(settings.border_width, color));
+            processed = Some(crate::border::apply(processed.as_ref().unwrap_or(&image), settings));
         }
         processed.map(Arc::new).unwrap_or(image)
     }
@@ -1527,6 +1566,27 @@ impl App {
         }
     }
 
+    fn color_picked(&mut self, color: Color) {
+        let Some(owner) = self.color_for.take() else {
+            let byte = |channel: f32| (channel * 255.0).round() as u8;
+            let hex = color.to_hex();
+            self.context.commands.push(Command::CopyText(hex.clone()));
+            self.context.commands.push(Command::Notify {
+                title: format!("Copied {hex}"),
+                body: format!("rgb({}, {}, {})", byte(color.r), byte(color.g), byte(color.b)),
+                color: Some(color),
+            });
+            return;
+        };
+        color_picker::deliver(owner, color);
+        if let Some(settings_window) = self.settings.as_mut() {
+            settings_window.window.dirty = true;
+        }
+        for editor in &mut self.editors {
+            editor.window.dirty = true;
+        }
+    }
+
     fn run_command(&mut self, command: Command) {
         match command {
             Command::Run(action) => self.run_action(action),
@@ -1537,6 +1597,11 @@ impl App {
                     self.error("Couldn't copy", "The clipboard is busy, try again");
                 }
             }
+            Command::PickColorFromScreen(owner) => {
+                self.start_snip(None, None, Purpose::Color);
+                self.color_for = Some(owner);
+            }
+            Command::ColorPicked(color) => self.color_picked(color),
             Command::Notify { title, body, color } => self.toast.note(&mut self.context, &title, &body, color, false),
             Command::OpenHistory => self.open_history(),
             Command::CloseHistory => self.close_history(),
